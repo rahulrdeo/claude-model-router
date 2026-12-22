@@ -686,3 +686,13 @@ test('a ping with no known price is still recorded in the cost ledger', async ($
   expect(ledger).toContain('"what":"keepWarm"')
   expect(ledger).toContain('no price for')
 })
+
+test('a resumed long chat does not get a second automatic handoff', async ($, on) => {
+  const { w, clock } = world(on, { handoff: 'handoff text', tokens: 260_000 })
+  const value = { base: 'claude-opus-5-5', effective: null, effort: null, taskScore: 70, lastTask: 'x', lastAnswer: '', history: [], autoHandoff: true }
+  on('state.get', { plugin: 'model-router', key: 'memory' } as never, () => ({ value: { value: { shape: 'memory-1', value }, version: 1 } }) as never)
+  await start($)
+  await endTurn($, 't1')
+  await clock.settle()
+  expect(w.completes.filter(c => c.model === 'sonnet').length).toBe(0)
+})

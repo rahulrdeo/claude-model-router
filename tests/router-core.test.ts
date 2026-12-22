@@ -24,7 +24,7 @@ import {
   tierForScore,
   tierOf,
 } from '../hooks/router-core'
-import { isContinuation } from '../hooks/router-core'
+import { errorKind, isContinuation } from '../hooks/router-core'
 
 const cfg = DEFAULT_CONFIG
 
@@ -601,5 +601,38 @@ describe('continuations', () => {
     expect(out.score).toBe(70)
     expect(out.tier).toBe('opus')
     expect(out.reason).toContain('continues the last task')
+  })
+})
+
+describe('logic repairs', () => {
+  const base = { ownScore: 40, score: 40, type: 'code', complexity: 'medium', output: 'normal', isFollowUp: false, signals: 1, words: 20, tier: 'sonnet', reason: 'x' } as never
+
+  test('short keywords must be whole words', () => {
+    const it = analyse('List the items on the site', [{ score: 90, type: 'architecture' }], cfg)
+    expect(it.isFollowUp).toBe(false)
+    expect(analyse('do it again', [{ score: 90, type: 'architecture' }], cfg).isFollowUp).toBe(true)
+  })
+
+  test('a move up the classifier asked for is not held; a guess by the rules still is', () => {
+    expect(decide({ score: 32, tier: 'sonnet', classified: true }, 'haiku', 5, cfg).target).toBe('sonnet')
+    expect(decide({ score: 32, tier: 'sonnet' }, 'haiku', 5, cfg).target).toBe('haiku')
+  })
+
+  test('"simple" on a prompt the rules rate Opus work is read as moderate', () => {
+    const v = { complexity: 'simple', sentiment: 'neutral', isFeedback: false } as never
+    expect(applyVerdict({ ...(base as object), ownScore: 100, score: 100, tier: 'opus' } as never, v, { taskScore: null, continues: false }, cfg).tier).not.toBe('haiku')
+    expect(applyVerdict({ ...(base as object), ownScore: 40 } as never, v, { taskScore: null, continues: false }, cfg).tier).toBe('haiku')
+  })
+
+  test('a busy API is told apart from a refused model', () => {
+    expect(errorKind('429 rate_limit_error')).toBe('temporary')
+    expect(errorKind('Overloaded')).toBe('temporary')
+    expect(errorKind('Request was aborted')).toBe('stopped')
+    expect(errorKind('model not found')).toBe('refused')
+  })
+
+  test('a runner count decides whether tests failed', () => {
+    expect(runFailed(false, 'ok: shows error: when the build FAILED\n 193 pass\n 0 fail', cfg)).toBe(false)
+    expect(runFailed(false, 'Tests: 2 failed, 0 failures elsewhere', cfg)).toBe(true)
   })
 })

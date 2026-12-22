@@ -3,6 +3,7 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
+import type { SavingsTotals } from '../types'
 
 import { decideAgentModel, parseAgentPick } from '../hooks/extras-core'
 import { DEFAULT_CONFIG, mergeConfig, parseRouteCommand } from '../hooks/router-core'
@@ -91,9 +92,9 @@ describe('pricing', () => {
 const HOME = '/home/tester'
 type World = { files: Map<string, string>; pick?: string }
 
-function world(on: On, pick?: string) {
+function world(on: On, pick?: string, stored?: Record<string, unknown>) {
   const w: World = { files: new Map(), pick }
-  mock.store(on)
+  mock.store(on, stored)
   mock.env(on, { HOME })
   const clock = mock.clock(on, { now: 1_700_000_000_000 })
   on('session.model', () => ({ value: 'claude-opus-5-5' }))
@@ -205,4 +206,29 @@ test('the warning threshold is read from the config and defaults to 150,000 toke
   expect(DEFAULT_CONFIG.handoff.warnAtTokens).toBe(150000)
   expect(mergeConfig({ handoff: { warnAtTokens: 0 } }).config.handoff.warnAtTokens).toBe(0)
   expect(mergeConfig({ handoff: { warnAtTokens: 'many' } }).warnings.length).toBe(1)
+})
+
+test('one-hour cache writes cost 2x input, and Haiku costs 5x on prompts over 100k', () => {
+  const p = DEFAULT_PRICES
+  expect(Math.abs((priceOf({ cache_creation_input_tokens: 1_000_000 }, 'claude-opus-5-6', p) ?? 0) - 5)).toBeLessThan(1e-9)
+  expect(Math.abs((priceOf({ cache_creation_input_tokens: 1_000_000, ephemeral_1h_input_tokens: 1_000_000 }, 'claude-opus-5-6', p) ?? 0) - 8)).toBeLessThan(1e-9)
+  expect(Math.abs((priceOf({ input_tokens: 1_000_000 }, 'claude-haiku-5-5', p, 50_000) ?? 0) - 0.1)).toBeLessThan(1e-9)
+  expect(Math.abs((priceOf({ input_tokens: 1_000_000 }, 'claude-haiku-5-5', p, 150_000) ?? 0) - 0.5)).toBeLessThan(1e-9)
+})
+
+test('the all-time total adds to what another session stored meanwhile', async ($, on) => {
+  const held: SavingsTotals = { ...emptyTotals(1), main: { count: 7, moved: 0, usd: 100, insteadOfUsd: 100 } }
+  // Nothing was stored when this session started; the other session's total came later.
+  on('store.get', { key: 'savingsTotals' } as never, (_, e, next) => ((e as { isVersioned?: boolean }).isVersioned ? next(e) : ({ value: undefined } as never)))
+  const written: SavingsTotals[] = []
+  on('store.set', { key: 'savingsTotals' } as never, (_, e, next) => {
+    written.push((e as { value: SavingsTotals }).value)
+    return next(e)
+  })
+  const { w } = world(on, undefined, { savingsTotals: held })
+  await start($)
+  await finish($, 't1', { input_tokens: 1000, output_tokens: 1000, model: 'claude-opus-5-5' })
+  expect(written.at(-1)?.main.count).toBe(8)
+  expect(written.at(-1)?.main.usd).toBeGreaterThan(100)
+  expect([...w.files.keys()].some(k => k.endsWith('cost-ledger.jsonl'))).toBe(true)
 })
