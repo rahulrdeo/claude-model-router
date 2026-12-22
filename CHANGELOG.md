@@ -4,6 +4,63 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.4.1] - 2026-12-23
+
+### Changed
+- **Opus is for whole products and professional deliverables.** 1.4.0 set the bar too low: it
+  told the classifier to rate advice, planning and calculations "complex". Those are now
+  moderate (Sonnet). Complex means a web app, a game, a desktop or mobile app, an Excel
+  workbook with macros, a professional presentation and similar, even when asked in one line.
+  A question about an app, or a change to one part of it, is moderate.
+
+## [1.4.0] - 2026-12-23
+
+### Changed
+- **The classifier's rating chooses the model, not the prompt's length.** A new task rated
+  "complex" now runs on Opus at medium effort (`classifier.bands.complex` is 65–74, was 48–74).
+  Before, a one-line prompt rated complex always landed on Sonnet, because its length put it at
+  the bottom of the range. For the old behaviour, set the range back to 48–74.
+- **The classifier rates the thinking an answer needs.** Its instructions described coding work
+  only; they now cover calculations, logic, optimisation, planning and decisions, with one-line
+  examples, and tell it to choose the higher level when torn.
+- **When the classifier gives no answer** and the rules find nothing but the length to go on, the
+  current model is kept. Before, a short prompt went to Haiku.
+
+## [1.3.0] - 2026-12-23
+
+A review of the router against a month of its own log.
+
+### Fixed
+- **A resumed chat forgot its task.** The chat's level lived only as long as the process, so
+  after a restart "continue", or any short message, in a big Opus build chat went to Haiku. The
+  level, the routed model and effort, and the last task are now kept with the transcript and
+  come back on a resume. In a chat the router has no record of, a message that continues
+  earlier work keeps the model, and the classifier is given the last task from the transcript.
+- **Automatic handoffs repeated** each time a long chat was resumed. Now once per long chat.
+- **`/clear` carried the old chat's level** into the new one.
+- **Work stuck on Haiku.** A move up asked for by the classifier was held by the switch margin.
+- **Complaints were too weak.** One that only the classifier recognises now moves one step up, as
+  a keyword complaint does, and a task that had to move up a model stays there.
+- **Harder follow-ups kept a small task's level.** They now rise to their own complexity.
+- **"Simple" verdicts on Opus-sized prompts** went to Haiku; they are now read as moderate.
+- **Short keywords matched inside words** ("it" in "items", "app" in "approve").
+- **Test runs read as failed** when a test's name contained "error"; the runner's count decides.
+- **Classifier timeouts on long prompts:** it is sent the first 2,000 and last 1,000 characters.
+- A rate limit, an overloaded API or a network error no longer pauses routing.
+- A message sent while a Keep warm ping ran was neither routed nor priced.
+- The log named the wrong model and effort for `/route next` turns.
+- **Prices:** one-hour cache writes cost 2x input (they were priced as five-minute ones, 1.25x),
+  and Haiku costs five times more in chats over 100,000 tokens. Earlier totals are not recalculated.
+- Sessions running side by side overwrote each other's all-time savings and log lines.
+
+### Added
+- Config: `context.keepModelAboveTokens` (100,000; 0 = off). In a bigger chat whose cache is
+  still warm, the router lowers the effort but does not move to a smaller model, because that
+  rebuilds the whole cache.
+
+### Changed
+- Needs Claude Code 2.1.354 or newer.
+
 ## [1.2.0] - 2026-11-15
 
 ### Fixed

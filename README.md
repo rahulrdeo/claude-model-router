@@ -24,8 +24,9 @@ Works the same on **Windows and macOS**, in the **terminal** and in the **Deskto
 
 | Step | What happens |
 |---|---|
-| 0. Classifier | A small model (Haiku, low effort) reads the new message with the previous task and the last answer, and returns its complexity, its sentiment and whether it is feedback on the last result. Feedback inherits the level of the task it refers to; negative feedback raises it. If the classifier fails or times out, the rules decide alone. |
+| 0. Classifier | A small model (Haiku, low effort) reads the new message with the previous task and the last answer, and returns its complexity (how much work the finished result takes, not how long the prompt is), its sentiment and whether it is feedback on the last result. Feedback inherits the level of the task it refers to; negative feedback raises it. Advice, calculations and single features are moderate (Sonnet); a whole web app, game, desktop or mobile app, Excel workbook with macros or professional deck is complex. A new task rated complex or architecture runs on Opus · medium even if the prompt is one line. If the classifier fails or times out, the rules decide alone; when they find nothing but the length to go on, the current model is kept. |
 | 0a. Continuing | A message that continues the last task keeps that task's level, whatever the classifier says: feedback on it, a short message asking to continue (`context.continueKeywords`: "continue", "go on", "yes", "do it"…, up to 4 words), or any message of up to 4 words right after you stopped a turn. So "Continue" after a stopped Opus task stays on Opus. A new short question after a finished task is still judged on its own. |
+| 0b. Resuming | The chat's level, model, effort and last task are kept with its transcript, so a resumed chat carries on where it was. `/clear` starts over. If the router has no record of a chat, a message that continues earlier work keeps the current model. |
 | 1. Prompt submitted | A `prompt.submit` hook scores the prompt from 0 to 100: length, task type (architecture, build, debugging, code, writing, quick Q&A), complexity keywords, code blocks, stack traces, file names and numbered requirements. |
 | 2. Context | The score is blended with recent prompts in the session. A short follow-up such as *"now do the same for billing"* is mostly judged by the conversation it continues, however long ago that was. |
 | 3. Model | `< haikuMax` → Haiku, `≥ opusMin` → Opus, anything else → Sonnet. |
@@ -33,6 +34,7 @@ Works the same on **Windows and macOS**, in the **terminal** and in the **Deskto
 | 4a. Limits | Structure (bullets, file names, code blocks) adds at most `scoring.structureCap` points, and build, code and writing requests stop at their `taskCeilings`. A long spec for a simple app therefore lands on Opus medium, not xhigh. |
 | 5. Quality first | When the analysis is unsure (the score sits just under a boundary, or the prompt gives nothing to go on), effort goes up one level. Low effort is only used for clearly simple prompts. |
 | 6. Stickiness | Model and effort change only when the score clears a boundary by a margin, and not again until a few prompts after a routed switch. The first prompt of a brand-new conversation has no cache to protect, so it is routed without stickiness. |
+| 6a. Exceptions | A move **up** that the classifier asked for is never held. A move **down** is held in a chat over `context.keepModelAboveTokens` (100,000) whose cache is still warm: the switch would rebuild the whole cache. |
 | 7. Mode | Auto applies the result. Recommend asks only when it would change something. Manual skips steps 1–6 entirely. |
 | 8. Switch | A `turn.step` hook sends each main-loop request of the turn with the chosen model and effort. Subagents are routed separately (see [Subagent Model Router](#subagent-model-router-cheaper-subagents)). |
 
@@ -48,7 +50,7 @@ Analysis is local and deterministic (well under a millisecond), so there's no no
 
 ## Requirements
 
-- Claude Code **2.1.325 or newer** (the version whose mod API this was built and tested against), in a terminal or the Claude Desktop app (Code tab).
+- Claude Code **2.1.354 or newer** (the version whose mod API this was built and tested against), in a terminal or the Claude Desktop app (Code tab).
 - Access to the models you route to. If you're on Bedrock, Vertex or a gateway, set `models` in the config to the IDs your provider uses (see [Configuration](#configuration)).
 
 ---
@@ -282,7 +284,7 @@ The ladder never uses Opus at low effort: a task that would get it runs on Sonne
 A response counts as failed when:
 - the turn ended in an **API error** or a **refusal**;
 - a **test or build run** (`npm test`, `pytest`, `cargo build`, `tsc`, `make` …; configurable) was **still failing** at the end of the turn. A failure that Claude fixed later in the same turn doesn't count;
-- your next prompt is a **short complaint** (*"that's wrong"*, *"still failing"*, *"try again"* …; configurable).
+- your next prompt is a **complaint**: a short one with a known phrase (*"that's wrong"*, *"still failing"*, *"try again"* …; configurable), or any the classifier reads as unhappy with the last answer.
 
 The next step up is more effort on the same model (up to `raiseEffortUpTo`), then the next model at high effort or more:
 
@@ -423,12 +425,13 @@ It's JSON with comments (`//`, `/* */` and trailing commas are fine), and every 
 | `thresholds.haikuMax` / `opusMin` | `30` / `65` | Model boundaries on the 0–100 score |
 | `thresholds.switchMargin` | `8` | How far past a model boundary a score must go to switch |
 | `thresholds.minPromptsBetweenSwitches` | `2` | Cool-down after a routed model or effort change (skipped for two-step jumps; none before the first switch) |
+| `context.keepModelAboveTokens` | `100000` | In a chat over this size whose cache is still warm, don't move to a smaller model (the effort can still drop); 0 = no limit |
 | `context.*` | see file | How earlier conversation and follow-ups count |
 | `classifier.enabled` | `true` | Turn the classifier on or off. Off means the rules alone decide, as in 2.2 |
 | `classifier.model` / `classifier.effort` | `haiku` / `low` | The model and effort that read each message |
 | `classifier.timeoutMs` | `3000` | Give up after this long and fall back to the rules (500–10000) |
 | `classifier.negativeBump` | `10` | Points added to the task's level by each negative feedback message |
-| `classifier.bands.<complexity>` | simple 0–29, moderate 30–64, complex 48–74, architecture 65–74 | The score range each complexity maps to. The rules' score is held inside it: architecture lands on Opus · medium, and higher levels come from escalation, `/route next` or an effort lock. Raise `max` to allow more (75–89 is Opus high, 90+ xhigh) |
+| `classifier.bands.<complexity>` | simple 0–29, moderate 30–64, complex 65–74, architecture 65–74 | The score range each complexity maps to. The rules' score is held inside it: complex and architecture land on Opus · medium, and higher levels come from escalation, `/route next` or an effort lock. Raise `max` to allow more (75–89 is Opus high, 90+ xhigh) |
 | `scoring.structureCap` | `20` | Bullets, file names, code blocks and stack traces together add at most this; a long spec is more text, not a harder task |
 | `scoring.taskCeilings.<type>` | `build`, `code`, `writing`: `70` | Highest score a task type can reach. 70 is the top of the Opus medium band, so these never get xhigh on their own. Architecture and debugging are uncapped. Setting this object replaces the defaults, so list every type you want capped |
 | `taskTypes`, `complexityBoosters`, `simplifiers`, `largeOutputKeywords` | see file | Keywords that set the task type and move the score |
