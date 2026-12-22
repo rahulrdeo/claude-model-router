@@ -126,10 +126,27 @@ export type CacheClockState = {
   lastPing?: string
 }
 
+/**
+ * What the router remembers of a chat, kept with its transcript so a resumed chat carries on at
+ * the level it was at, and does not get a second automatic handoff.
+ */
+export type RouterMemory = {
+  /** The session's own model when this was kept; a different one now means the person changed it. */
+  base: string
+  effective: Tier | null
+  effort: Effort | null
+  taskScore: number | null
+  lastTask: string
+  lastAnswer: string
+  history: HistoryItem[]
+  autoHandoff: boolean
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'model-router': {
       session: RouterSession
+      memory: Shaped<RouterMemory | null>
       agentPicks: Shaped<AgentPickRow[]>
       handoff: Shaped<HandoffState>
       cacheClock: Shaped<CacheClockState>
