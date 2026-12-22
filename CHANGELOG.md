@@ -4,6 +4,19 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.4.2] - 2026-12-23
+
+### Fixed
+- **The first message of a desktop chat was misjudged.** The desktop app puts a hidden note of
+  several hundred words in front of it, and the router scored the note as if you had typed it:
+  "What is 2+2?" counted as 633 words and went to Sonnet at high effort. The note is now taken
+  off before the message is scored, sent to the classifier or remembered as the last task. What
+  Claude itself receives is unchanged.
+
+### Removed
+- The 1.3.0 rule that read a "simple" verdict as moderate when the rules scored the prompt high.
+  It came from log entries distorted by the same note. The classifier's "simple" now stands.
+
 ## [1.4.1] - 2026-12-23
 
 ### Changed
