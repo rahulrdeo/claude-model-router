@@ -14,7 +14,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import type { AgentPickRow, CacheClockState, HandoffState, RouterSession, SavingsItem, SavingsTotals } from '../types'
+import type { AgentPickRow, CacheClockState, HandoffState, RouterMemory, RouterSession, SavingsItem, SavingsTotals } from '../types'
 import { CONFIG_TEMPLATE } from './config-template'
 import { addItem, tokenTotals, emptyTotals, familyOf, insteadOfTokens, keepWarmCosts, netSaved, priceOf, savedShare, usd, type CostItem, type Tokens } from './savings-core'
 import {
@@ -53,6 +53,7 @@ import {
   decide,
   decideEffort,
   DEFAULT_CONFIG,
+  errorKind,
   escalate,
   formatCombo,
   HELP_TEXT,
@@ -101,6 +102,9 @@ const INITIAL: RouterSession = {
   lastAnswer: '',
 }
 const session = atom({ plugin: 'model-router', key: 'session' } as const, INITIAL)
+
+/** Kept with the transcript (`lasts`): `session` above is lost when the app restarts. */
+const memory = atom({ plugin: 'model-router', key: 'memory' } as const, null as RouterMemory | null, { shape: 'memory-1' })
 
 const AGENTS_PANE = 'model-router-agents'
 const HANDOFF_PANE = 'model-router-handoff'
@@ -178,6 +182,14 @@ let lastRunFailed = false
 let lastTurnStopped = false
 /** Whether this process has sent a main-loop request yet (after which a prompt cache exists). */
 let sawMainRequest = false
+/** What the last main-loop request was really sent with, /route next included. */
+let lastSent: { model: string; effort?: string } | null = null
+/** The conversation this module's state belongs to; /clear and /resume swap it in place. */
+let boundSession = ''
+/** Set by /clear: the next conversation must not take up what was kept for the last one. */
+let wasCleared = false
+/** The main-loop turn that is running, or ran last. */
+let currentTurn = ''
 let logQueue: Promise<void> = Promise.resolve()
 /** /route agents|handoff|clock on|off, kept in the store; undefined = the config's setting. */
 let agentsOverride: boolean | undefined
@@ -282,20 +294,32 @@ function appendJsonLine($: EngineInterface, path: string, entry: Record<string, 
     .then(async () => {
       const session = await $.session.id().catch(() => 'unknown')
       const line = JSON.stringify({ ts: new Date(await $.clock.now()).toISOString(), session, ...entry }) + '\n'
-      let existing = ''
-      if (await $.fs.exists(path)) {
-        const st = await $.fs.stat(path)
-        if (st.size > MAX_READ_BYTES) {
-          // Too big for the engine to read back (an older version, or edited by hand):
-          // start a new log rather than lose every line from now on.
-          await $.fs.write(`${path}.1`, `{"note":"the file was over ${MAX_READ_BYTES} bytes and could not be rotated; a new one was started"}\n`)
-        } else if (st.size + line.length > maxBytes) {
-          await $.fs.write(`${path}.1`, await $.fs.read(path))
-        } else {
-          existing = await $.fs.read(path)
+      // Several sessions write the same files: each write holds only if nobody wrote since the
+      // read, and is tried again when somebody did, so no session drops another's lines.
+      for (let attempt = 0; attempt < 6; attempt++) {
+        let existing = ''
+        let version: number | undefined = 0
+        if (await $.fs.exists(path)) {
+          const st = await $.fs.stat(path)
+          version = st.version
+          if (st.size > MAX_READ_BYTES) {
+            // Too big for the engine to read back (an older version, or edited by hand):
+            // start a new log rather than lose every line from now on.
+            await $.fs.write(`${path}.1`, `{"note":"the file was over ${MAX_READ_BYTES} bytes and could not be rotated; a new one was started"}\n`)
+          } else if (st.size + line.length > maxBytes) {
+            await $.fs.write(`${path}.1`, await $.fs.read(path))
+          } else {
+            existing = await $.fs.read(path)
+          }
         }
+        if (version === undefined) {
+          await $.fs.write(path, existing + line)
+          return
+        }
+        const r = await $.fs.write(path, existing + line, { ifVersion: version })
+        if (r?.isSet !== false) return
       }
-      await $.fs.write(path, existing + line)
+      debug($, `write to ${path} skipped: other sessions kept writing it`)
     })
     .catch(err => debug($, `write to ${path} failed: ${errText(err)}`))
   return logQueue
@@ -307,12 +331,29 @@ function appendJsonLine($: EngineInterface, path: string, entry: Record<string, 
 
 const ledgerPath = () => joinPath(dir, 'cost-ledger.jsonl')
 
+/** Adds to the stored all-time totals, which every session shares: read, add, write if unchanged. */
+async function addToAllTime($: EngineInterface, item: CostItem): Promise<SavingsTotals> {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const held = await $.store.get('savingsTotals', { isVersioned: true })
+    const next: SavingsTotals = addItem(isTotals(held.value) ? held.value : emptyTotals(item.at), item)
+    const r = await $.store.set('savingsTotals', next, { ifVersion: held.version })
+    if (r.isSet) return next
+  }
+  throw new Error('other sessions kept writing the all-time totals')
+}
+
 async function recordCost($: EngineInterface, item: CostItem): Promise<void> {
   if (!cfg.savings.enabled) return
   try {
     await update($, savingsSession, (t): SavingsTotals => addItem(t, item))
-    const all = await update($, savingsAll, (t): SavingsTotals => addItem(t, item))
-    await $.store.set('savingsTotals', all)
+    try {
+      const all = await addToAllTime($, item)
+      await update($, savingsAll, (): SavingsTotals => all)
+    } catch (err) {
+      // The ledger line below still records it.
+      debug($, `all-time savings not updated: ${errText(err)}`)
+      await update($, savingsAll, (t): SavingsTotals => addItem(t, item))
+    }
     // The panel's list shows work and spending you chose; the router's own small calls are in the totals.
     if (item.kind !== 'overhead' || item.what === 'handoff' || item.what === 'keepWarm') {
       await update($, savingsRecent, (l): SavingsItem[] => [...l, item].slice(-40))
@@ -325,7 +366,8 @@ async function recordCost($: EngineInterface, item: CostItem): Promise<void> {
 
 /** Records a helper call's tokens (classifier, subagent pick, handoff, keep-warm) as spending. */
 function recordCall($: EngineInterface, what: 'classifier' | 'picks' | 'handoff' | 'keepWarm', model: string, tokens: Tokens | null | undefined, label: string): Promise<void> {
-  const cost = priceOf(tokens, model, cfg.savings.prices)
+  const promptTokens = (tokens?.input_tokens ?? 0) + (tokens?.cache_read_input_tokens ?? 0) + (tokens?.cache_creation_input_tokens ?? 0)
+  const cost = priceOf(tokens, model, cfg.savings.prices, promptTokens)
   if (cost === null) {
     // Keep-warm pings are always recorded, so their spending is never invisible.
     if (what !== 'keepWarm') return Promise.resolve()
@@ -458,10 +500,20 @@ async function askRecommend(
 }
 
 const CLASSIFIER_SYSTEM = `You classify one message from a person to an AI coding assistant, given the previous task and the assistant's last answer. Reply with JSON only, no other text: {"complexity":"simple|moderate|complex|architecture","sentiment":"approve|neutral|negative","isFeedback":true|false}
-complexity: how hard the work the message asks for is. simple: a quick question or a small edit. moderate: one feature or fix. complex: a multi-part build or debugging across files. architecture: system design or a large refactor.
+complexity: how much work the finished result takes. Judge the result, not the message: one line can ask for a whole app, and a long message can ask for a small edit.
+simple: a fact, a definition, a quick lookup, a small edit, a one-step calculation.
+moderate: one contained piece of work. A single function, script, feature or fix; an explanation, comparison, recommendation or piece of advice; a calculation or logic problem; a schedule; an email or short document; a basic spreadsheet or a few slides.
+complex: building a whole product or a professional deliverable with many parts that must work together. A web app, a game, a desktop, Android or iOS app, an Excel workbook with macros or linked models, a professional presentation or full report, a dashboard, an automation system, a hard bug across many files.
+architecture: designing a large system, or a large refactor or migration.
+Examples: "What is compound interest?" simple. "Should I prepay my loan or invest the money?" moderate. "Schedule 12 nurses over 4 weeks" moderate. "Write a function that computes compound interest" moderate. "Fix the login button in my web app" moderate. "Develop a snake game" complex. "Make an Excel budget tracker with macros" complex. "Create a board deck on project status" complex. "Build an Android expense app" complex. "Split our monolith into services" architecture.
+A question or a change to one part of an app is not complex because an app is involved. When torn between moderate and complex, choose complex only if the result is a whole product or deliverable.
 isFeedback: true when the message reacts to or continues the previous task ("still wrong", "perfect, thanks", "now make the chart red", "continue", "go on", "keep going" — also after an answer that was stopped or cut short) rather than starting an unrelated task. A one-word "continue" is never a new simple task.
-sentiment: how the person feels about the last answer: approve, neutral, or negative (frustrated, or says it is wrong or broken).
-Judge the work the message asks for, not its length: a short message can still ask for hard work.`
+sentiment: how the person feels about the last answer: approve, neutral, or negative (frustrated, or says it is wrong or broken).`
+
+/** A long message cut to its start and end, where the request itself usually is, so the classifier answers in time. */
+function clipMessage(text: string): string {
+  return text.length <= 3000 ? text : `${text.slice(0, 2000)}\n[... ${text.length - 3000} characters left out ...]\n${text.slice(-1000)}`
+}
 
 /** Asks the classifier model about one message. Null when it does not answer usably. */
 async function classify($: EngineInterface, text: string, s: Required<RouterSession>): Promise<Verdict | null> {
@@ -469,7 +521,7 @@ async function classify($: EngineInterface, text: string, s: Required<RouterSess
   const prompt = [
     `Previous task: ${s.lastTask || '(none yet)'}`,
     `Last answer (excerpt)${lastTurnStopped ? ', stopped by the person before it finished' : ''}: ${s.lastAnswer || '(none yet)'}`,
-    `Message: ${text}`,
+    `Message: ${clipMessage(text)}`,
   ].join('\n\n')
   const r = await $.model.complete({ model: c.model, system: CLASSIFIER_SYSTEM, prompt, maxTokens: 80, effort: c.effort, timeoutMs: c.timeoutMs })
   await recordCall($, 'classifier', c.model, r.usage, 'prompt classifier')
@@ -481,15 +533,15 @@ async function classify($: EngineInterface, text: string, s: Required<RouterSess
 }
 
 /** Runs the classifier for a prompt that will be analysed. Never throws; `ms` is what it took. */
-async function classifyPrompt($: EngineInterface, text: string, s: Required<RouterSession>, pending: boolean): Promise<{ verdict: Verdict | null; ms: number }> {
+async function classifyPrompt($: EngineInterface, text: string, s: Required<RouterSession>, pending: boolean): Promise<{ verdict: Verdict | null; ms: number; hasFailed?: boolean }> {
   if (!cfg.classifier.enabled || pending || mode === 'manual' || mode === 'off') return { verdict: null, ms: 0 }
   const started = await $.clock.now()
   try {
     const verdict = await classify($, text, s)
-    return { verdict, ms: (await $.clock.now()) - started }
+    return { verdict, ms: (await $.clock.now()) - started, hasFailed: verdict === null }
   } catch (err) {
     debug($, `classifier failed, rules decide alone: ${errText(err)}`)
-    return { verdict: null, ms: (await $.clock.now()) - started }
+    return { verdict: null, ms: (await $.clock.now()) - started, hasFailed: true }
   }
 }
 
@@ -525,8 +577,113 @@ async function notePersonPick($: EngineInterface, pick: { model?: string; effort
   await refreshStatus($).catch(() => undefined)
 }
 
+// ---------------------------------------------------------------------------
+// Memory of a chat across restarts.
+
+/** Keeps the chat's level with its transcript. Never throws. */
+async function keepMemory($: EngineInterface): Promise<void> {
+  try {
+    const s = normalize(await read($, session))
+    const h = await read($, handoffState)
+    const value: RouterMemory = {
+      base: baseModel,
+      effective: s.effective,
+      effort: s.effort,
+      taskScore: s.taskScore,
+      lastTask: s.lastTask,
+      lastAnswer: s.lastAnswer,
+      history: s.history,
+      autoHandoff: h.autoFired,
+    }
+    await update($, memory, (): RouterMemory | null => value, { lasts: 'transcript' })
+  } catch (err) {
+    debug($, `could not keep the chat's memory: ${errText(err)}`)
+  }
+}
+
+/** Takes up what was kept for a resumed chat, when this process knows nothing of it yet. */
+async function recallMemory($: EngineInterface): Promise<void> {
+  const m = await read($, memory)
+  if (!m || typeof m !== 'object' || !Array.isArray(m.history)) return
+  if (m.autoHandoff === true) await update($, handoffState, (p): HandoffState => ({ ...p, autoFired: true }))
+  const s = normalize(await read($, session))
+  if (s.last !== null || s.taskScore !== null || s.history.length > 0) return
+  const isSameBase = m.base === baseModel && mode !== 'off' && mode !== 'manual'
+  await update($, session, (p): RouterSession => ({
+    ...normalize(p),
+    effective: isSameBase && m.effective !== null && (TIERS as readonly string[]).includes(m.effective) ? m.effective : p.effective,
+    effort: isSameBase && isEffort(m.effort) ? m.effort : (p.effort ?? null),
+    taskScore: typeof m.taskScore === 'number' ? Math.max(0, Math.min(100, m.taskScore)) : null,
+    lastTask: String(m.lastTask ?? '').slice(0, 400),
+    lastAnswer: String(m.lastAnswer ?? '').slice(0, 600),
+    history: m.history.filter(h => typeof h?.score === 'number' && typeof h?.type === 'string').slice(-Math.max(1, cfg.context.historySize)),
+  }))
+}
+
+/** Points the overrides at what the session is routed to. */
+async function applySessionOverrides($: EngineInterface): Promise<void> {
+  const s = normalize(await read($, session))
+  if (mode === 'off' || s.disabledReason) {
+    override = undefined
+    effortOverride = undefined
+  } else {
+    override = mode === 'lock' ? modelFor(lockModel) : mode === 'manual' ? undefined : modelFor(s.effective)
+    effortOverride = effortFor(effortMode === 'lock' ? effortLock : mode === 'manual' ? null : s.effort)
+  }
+}
+
+/** /clear and an in-app /resume swap the conversation without a new session.start: start over. */
+async function followSession($: EngineInterface): Promise<void> {
+  const id = await $.session.id().catch(() => '')
+  if (!id || id === boundSession) return
+  const isSwap = boundSession !== ''
+  boundSession = id
+  if (!isSwap) return
+  await update($, session, (): RouterSession => INITIAL)
+  await update($, handoffState, (): HandoffState => HANDOFF_INITIAL)
+  const now = await $.clock.now()
+  await update($, savingsSession, (): SavingsTotals => emptyTotals(now))
+  sawMainRequest = false
+  lastTurnStopped = false
+  lastAnswerAt = 0
+  lastPricedFamily = undefined
+  await stopClock($)
+  if (!wasCleared) await recallMemory($)
+  wasCleared = false
+  await applySessionOverrides($)
+}
+
+/**
+ * The previous task and answer read from the transcript, for a chat the router has no record of
+ * (it was switched on part-way, or the chat is older than its memory). The classifier can then
+ * tell a follow-up from a new task.
+ */
+async function withTranscript($: EngineInterface, s: Required<RouterSession>): Promise<Required<RouterSession>> {
+  if (s.lastTask) return s
+  try {
+    const messages = await $.session.messages()
+    const words = (t: string) => t.trim().split(/\s+/).length
+    const task = messages.findLast(m => m.role === 'user' && words(m.text) > 4)
+    const answer = messages.findLast(m => m.role === 'assistant' && m.text.trim() !== '')
+    return { ...s, lastTask: (task?.text ?? '').trim().slice(0, 400), lastAnswer: s.lastAnswer || (answer?.text ?? '').trim().slice(0, 600) }
+  } catch (err) {
+    debug($, `could not read the earlier chat: ${errText(err)}`)
+    return s
+  }
+}
+
+/** The chat's size when it is big and its cache is still warm; undefined otherwise. */
+async function bigWarmChat($: EngineInterface): Promise<number | undefined> {
+  const limit = cfg.context.keepModelAboveTokens
+  if (limit <= 0) return undefined
+  const clock = await read($, cacheClock)
+  if (clock.expiresAt === null || (await $.clock.now()) >= clock.expiresAt) return undefined
+  const tokens = (await $.session.usage().catch(() => null))?.context.tokens ?? clock.tokens ?? 0
+  return tokens > limit ? tokens : undefined
+}
+
 /** Auto, recommend and lock: analyse a prompt and set the model and effort. Throws on failure. */
-async function route($: EngineInterface, text: string, hasOnce: boolean, classified: { verdict: Verdict | null; ms: number }): Promise<void> {
+async function route($: EngineInterface, text: string, hasOnce: boolean, classified: { verdict: Verdict | null; ms: number; hasFailed?: boolean }): Promise<void> {
   const s = normalize(await read($, session))
   if (s.disabledReason) return
   const started = await $.clock.now()
@@ -537,22 +694,35 @@ async function route($: EngineInterface, text: string, hasOnce: boolean, classif
   // asking to continue ("continue", "go on", "yes"), or a short message after a stopped turn.
   // Such a message neither enters the history nor replaces the task's level, unless it is
   // negative feedback (then the level climbs).
-  const continues = s.taskScore !== null && (classified.verdict?.isFeedback === true || isContinuation(text, cfg) || (lastTurnStopped && a.words <= 4))
-  const isNewTask = !continues
+  const asksToContinue = classified.verdict?.isFeedback === true || isContinuation(text, cfg) || (lastTurnStopped && a.words <= 4)
+  const continues = s.taskScore !== null && asksToContinue
   if (classified.verdict) a = applyVerdict(a, classified.verdict, { taskScore: s.taskScore, continues }, cfg)
   else if (continues) a = applyVerdict(a, { complexity: 'simple', sentiment: 'neutral', isFeedback: false }, { taskScore: s.taskScore, continues }, cfg)
   const cur = currentCombo(s)
+  // Follow-up work that is harder than the task it follows becomes the task from here on.
+  const isRaised = continues && s.taskScore !== null && a.score > s.taskScore
 
   // Model, with stickiness.
   // The first prompt of a brand-new conversation has no prompt cache to protect,
   // so stickiness does not apply to it.
   const isFresh = !sawMainRequest && (await $.session.turns().catch(() => 2)) <= 1
-  const d: Decision =
+  // It continues work whose level the router never saw: stay on what the chat runs on.
+  const isUnknownWork = mode !== 'lock' && !continues && asksToContinue && cur.tier !== null && !isFresh
+  // The classifier gave no answer and the rules found nothing to go on but the length, which says
+  // nothing about how hard the work is: stay on what runs now.
+  const isUnrated = mode !== 'lock' && classified.hasFailed === true && !continues && !isUnknownWork && a.signals === 0 && cur.tier !== null
+  const isNewTask = !continues && !isUnknownWork && !isUnrated
+  let d: Decision =
     mode === 'lock'
       ? { recommended: lockModel, target: lockModel, isSwitch: cur.tier !== lockModel }
       : cur.tier && !isFresh
         ? decide(a, cur.tier, s.promptsSinceSwitch, cfg)
         : { recommended: a.tier, target: a.tier, isSwitch: a.tier !== cur.tier }
+  // Moving a big warm chat down rebuilds its whole cache, and moving back does so again.
+  if (mode !== 'lock' && cur.tier && !isFresh && TIERS.indexOf(d.target) < TIERS.indexOf(cur.tier)) {
+    const big = await bigWarmChat($)
+    if (big !== undefined) d = { recommended: d.recommended, target: cur.tier, isSwitch: false, heldBecause: `a ${formatTokens(big)} chat is warm on ${capWord(cur.tier)}` }
+  }
   // Effort, as part of the same decision, with its own stickiness.
   const recommendedEffort = effortMode === 'lock' ? effortLock : recommendEffort(a, d.recommended, cfg).effort
   const ed =
@@ -565,13 +735,27 @@ async function route($: EngineInterface, text: string, hasOnce: boolean, classif
   let heldBecause = d.heldBecause ?? ed.heldBecause
   let reason = a.reason
 
+  if ((isUnknownWork || isUnrated) && cur.tier) {
+    recommended = { tier: cur.tier, effort: effortMode === 'lock' ? effortLock : (cur.effort ?? recommendEffort(a, cur.tier, cfg).effort) }
+    target = recommended
+    heldBecause = undefined
+    reason = isUnrated ? 'no answer from the classifier and no clear signals; model kept' : 'continues earlier work in this chat; model kept'
+  }
+
   // Escalation from a failed last turn: at least one step up, past stickiness.
-  const escTo = s.escalation ? escalationTarget(s.escalation.from) : null
-  if (s.escalation && escTo) {
+  // A complaint only the classifier recognised (no keyword, or a long one) counts as one too.
+  const isComplaint = cfg.escalation.enabled && s.last !== null && classified.verdict?.isFeedback === true && classified.verdict.sentiment === 'negative'
+  const escalation =
+    s.escalation ??
+    (isComplaint && cur.tier && !hasOnce
+      ? { reason: 'you said the last result was poor', from: { tier: cur.tier, effort: cur.effort ?? bandEffort(cur.tier, s.taskScore ?? 50, cfg) } }
+      : null)
+  const escTo = escalation ? escalationTarget(escalation.from) : null
+  if (escalation && escTo) {
     recommended = maxCombo(recommended, escTo)
     target = maxCombo(target, escTo)
     heldBecause = undefined
-    reason = `escalated: ${s.escalation.reason}; ${a.reason}`
+    reason = `escalated: ${escalation.reason}; ${a.reason}`
   }
 
   // What the person picked themselves stays: the recommendation is shown, not applied.
@@ -611,6 +795,9 @@ async function route($: EngineInterface, text: string, hasOnce: boolean, classif
     }
   }
 
+  // A task that had to move up a model stays there: its level rises to that model's range.
+  const escalatedFloor = !escTo || isNewTask || hasOnce ? 0 : chosen.tier === 'opus' ? cfg.thresholds.opusMin : chosen.tier === 'sonnet' ? cfg.thresholds.haikuMax : 0
+
   const modelSwitched = chosen.tier !== cur.tier
   const effortSwitched = chosen.effort !== cur.effort
   if (!hasOnce) {
@@ -626,8 +813,9 @@ async function route($: EngineInterface, text: string, hasOnce: boolean, classif
       promptsSinceSwitch: !hasOnce && modelSwitched ? 0 : p.promptsSinceSwitch + 1,
       promptsSinceEffortSwitch: !hasOnce && effortSwitched ? 0 : p.promptsSinceEffortSwitch + 1,
       history: isNewTask ? [...p.history, { score: a.score, type: a.type }].slice(-Math.max(1, cfg.context.historySize)) : p.history,
-      taskScore: isNewTask || classified.verdict?.sentiment === 'negative' ? a.score : p.taskScore,
-      lastTask: isNewTask ? text.slice(0, 400) : p.lastTask,
+      // An unrated task has no level, so a "continue" after it keeps the model too.
+      taskScore: isUnrated ? null : isNewTask ? a.score : p.taskScore === null ? null : Math.max(isRaised ? a.score : p.taskScore, escalatedFloor),
+      lastTask: isNewTask || isUnrated ? text.slice(0, 400) : p.lastTask,
       // The recommendation before stickiness, so the status line can show "held".
       last: { recommended, chosen, reason, heldBecause },
       // An escalation is used once: applied, offered, or replaced by your /route next.
@@ -651,7 +839,7 @@ async function route($: EngineInterface, text: string, hasOnce: boolean, classif
     chosen: hasOnce ? { tier: once?.tier ?? cur.tier, effort: once?.effort ?? cur.effort } : chosen,
     decision: how,
     held: heldBecause,
-    escalation: s.escalation?.reason,
+    escalation: escalation?.reason,
     verdict: classified.verdict ? `${classified.verdict.complexity}/${classified.verdict.sentiment}/${classified.verdict.isFeedback ? 'feedback' : 'task'}` : undefined,
     classifierMs: classified.ms,
     model: (hasOnce ? once?.model : undefined) ?? override ?? baseModel,
@@ -764,6 +952,7 @@ async function writeHandoff($: EngineInterface, why: 'auto' | 'command'): Promis
     $.ui.toast(why === 'auto'
       ? `model-router: this chat passed ${formatTokens(cfg.handoff.autoAtTokens)}. A handoff is ready in the Handoff pane: copy it or start a new chat.`
       : 'model-router: handoff ready in the Handoff pane.')
+    await keepMemory($)
     await writeLog($, { event: 'handoff', why, tokens, chars: text.length, ms: (await $.clock.now()) - startedAt, omitted: t.omitted, redacted })
   } catch (err) {
     await update($, handoffState, (p): HandoffState => ({ ...p, status: 'failed', detail: errText(err) }))
@@ -981,6 +1170,11 @@ async function ping($: EngineInterface): Promise<void> {
   } finally {
     pinging = false
   }
+  // You sent a message while the ping ran: that turn owns the clock now.
+  if ((await read($, cacheClock)).expiresAt === null) {
+    if (r.isAnswered) await recordCall($, 'keepWarm', lastAnswerModel || baseModel, r.usage, 'keep-warm ping')
+    return
+  }
   const now = await $.clock.now()
   const hhmm = new Date(now).toISOString().slice(11, 16)
   if (!r.isAnswered) {
@@ -1021,6 +1215,10 @@ export const register: Register = on => {
   lastRunFailed = false
   lastTurnStopped = false
   sawMainRequest = false
+  lastSent = null
+  boundSession = ''
+  wasCleared = false
+  currentTurn = ''
   logQueue = Promise.resolve()
   agentsOverride = undefined
   handoffOverride = undefined
@@ -1076,14 +1274,10 @@ export const register: Register = on => {
       handoffOverride = typeof storedHandoff === 'boolean' ? storedHandoff : undefined
       clockOverride = typeof storedClock === 'boolean' ? storedClock : undefined
       // After a hot reload, carry on with what the session was already routed to.
-      const s = normalize(await read($, session))
-      if (mode === 'off' || s.disabledReason) {
-        override = undefined
-        effortOverride = undefined
-      } else {
-        override = mode === 'lock' ? modelFor(lockModel) : mode === 'manual' ? undefined : modelFor(s.effective)
-        effortOverride = effortFor(effortMode === 'lock' ? effortLock : mode === 'manual' ? null : s.effort)
-      }
+      // After a restart, with what was kept in the transcript.
+      boundSession = await $.session.id().catch(() => '')
+      await recallMemory($)
+      await applySessionOverrides($)
     } catch (err) {
       debug($, `startup failed, routing stays off this session: ${errText(err)}`)
       override = undefined
@@ -1128,6 +1322,7 @@ export const register: Register = on => {
     }
     try {
       await loadConfig($)
+      await followSession($)
       // The person is here: other sessions' Keep warm sees it and stops.
       await markActive($, await $.clock.now())
       // A model picked in the app or with /model since the last prompt: the person's choice wins.
@@ -1148,7 +1343,7 @@ export const register: Register = on => {
         await noteFailure($, 'you said the last result was poor', mode === 'manual')
       }
       if (mode === 'auto' || mode === 'recommend' || mode === 'lock') {
-        const classified = await classifyPrompt($, e.text, s, pending !== null)
+        const classified = await classifyPrompt($, e.text, mode === 'lock' ? s : await withTranscript($, s), pending !== null)
         await route($, e.text, pending !== null, classified)
       } else if (mode === 'manual') {
         // No analysis. A pending escalation was already suggested; it is not applied.
@@ -1163,20 +1358,28 @@ export const register: Register = on => {
     return next(e)
   }).catch(($, e, next) => next(e)) // never block a prompt, even if the hook overruns
 
+  on('session.end', async (_, e, next) => {
+    if (e.reason === 'clear') wasCleared = true
+    return next(e)
+  })
+
   on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined && !pinging) {
+    if (e.agentId === undefined) {
+      currentTurn = e.turnId
       // A turn refreshes the cache: the countdown restarts when it ends.
       await stopClock($).catch(() => undefined)
     }
     if (e.agentId === undefined) {
       lastRunFailed = false
+      lastSent = null
       if (once && once.turnId === undefined) once = { ...once, turnId: e.turnId }
     }
     return next(e)
   })
 
   on('turn.step', async function* ($, e, next) {
-    if (e.agentId !== undefined || pinging) return yield* next(e)
+    // A ping is no turn of yours; a turn you start while one runs is routed as usual.
+    if (e.agentId !== undefined || (pinging && e.turnId !== currentTurn)) return yield* next(e)
     // `e` is the session's own model and effort, before any rewrite of ours: a change since
     // the last request means the person picked something in the app.
     if (baseModel && isOtherModel(e.model, baseModel, cfg)) await notePersonPick($, { model: e.model }).catch(() => undefined)
@@ -1200,6 +1403,7 @@ export const register: Register = on => {
       changed = true
     }
     const sentModel = rewrite.model
+    lastSent = { model: sentModel, effort: rewrite.effort === undefined ? undefined : String(rewrite.effort) }
     if (!changed) {
       const result = yield* next(e)
       await learnTtl($, e.index, sentModel, result?.usage)
@@ -1218,13 +1422,21 @@ export const register: Register = on => {
         yield step.value
       }
     } catch (err) {
-      if (hasOutput) throw err
+      if (hasOutput || errorKind(errText(err)) === 'stopped') throw err
+      // A busy or unreachable API says nothing about the model: this request alone runs on the
+      // session's own, and routing stays on.
+      if (errorKind(errText(err)) === 'temporary') {
+        lastSent = { model: e.model, effort: e.effort === undefined ? undefined : String(e.effort) }
+        await writeLog($, { event: 'error', where: 'turn.step', model, effort, error: errText(err), isTemporary: true })
+        return yield* next(e)
+      }
       // The routed model or effort was refused before anything streamed (unknown alias,
       // no access on this provider...). Pause routing and run on the session's own.
       const reason = `${model ?? e.model}${effort ? ` · ${effort}` : ''} unavailable`
       override = undefined
       effortOverride = undefined
       once = null
+      lastSent = { model: e.model, effort: e.effort === undefined ? undefined : String(e.effort) }
       await update($, session, s => ({ ...normalize(s), effective: tierOf(baseModel, cfg) ?? null, effort: null, disabledReason: reason })).catch(() => undefined)
       await writeLog($, { event: 'error', where: 'turn.step', model, effort, error: errText(err) })
       $.ui.toast(`model-router: ${reason} (${errText(err)}); using the session's own model and effort. /route reload resumes.`)
@@ -1281,12 +1493,13 @@ export const register: Register = on => {
       }
       return result
     }
-    if (pinging) return result
+    if (pinging && e.turnId !== currentTurn) return result
     // Cost: this turn on the model it ran on, and on the session's own model.
     try {
       if (cfg.savings.enabled && e.usage) {
         const at = await $.clock.now()
-        const ranOn = e.usage.model || (override ?? baseModel)
+        const ranOn = e.usage.model || (lastSent?.model ?? override ?? baseModel)
+        const chatTokens = (await $.session.usage().catch(() => null))?.context.tokens ?? 0
         const insteadOf = baseModel || ranOn
         const family = familyOf(ranOn)
         // Had the session's model kept running, its cache would still be warm when the last
@@ -1294,8 +1507,8 @@ export const register: Register = on => {
         const idle = lastAnswerAt > 0 ? at - (e.durationMs ?? 0) - lastAnswerAt : Number.POSITIVE_INFINITY
         const switched = lastPricedFamily !== undefined && family !== lastPricedFamily
         const wouldHit = switched && idle < cacheTtlMs(cfg, ttlEvidenceNow())
-        const cost = priceOf(e.usage, ranOn, cfg.savings.prices)
-        const instead = priceOf(insteadOfTokens(e.usage, wouldHit), insteadOf, cfg.savings.prices)
+        const cost = priceOf(e.usage, ranOn, cfg.savings.prices, chatTokens)
+        const instead = priceOf(insteadOfTokens(e.usage, wouldHit), insteadOf, cfg.savings.prices, chatTokens)
         const label = familyOf(ranOn) === familyOf(insteadOf) ? `${famName(ranOn)}, your model${wouldHit ? ' (switched back)' : ''}` : `${famName(ranOn)} instead of ${famName(insteadOf)}${wouldHit ? ' (cache rebuilt)' : ''}`
         if (cost === null || instead === null) await recordCost($, { at, kind: 'unpriced', ranOn, label })
         else await recordCost($, { at, kind: 'main', ranOn, insteadOf, usd: cost, insteadOfUsd: instead, label })
@@ -1307,7 +1520,7 @@ export const register: Register = on => {
     // Cache clock: the answer just written is cached from now.
     try {
       lastAnswerAt = await $.clock.now()
-      lastAnswerModel = override ?? baseModel
+      lastAnswerModel = lastSent?.model ?? override ?? baseModel
       if (clockOn()) {
         const now = await $.clock.now()
         const ttlMs = cacheTtlMs(cfg, ttlEvidenceNow())
@@ -1356,8 +1569,8 @@ export const register: Register = on => {
           event: 'turn',
           turnId: e.turnId,
           reason: e.reason,
-          model: override ?? baseModel,
-          effort: effortOverride ?? baseEffort ?? 'default',
+          model: lastSent?.model ?? override ?? baseModel,
+          effort: lastSent?.effort ?? effortOverride ?? baseEffort ?? 'default',
           durationMs: e.durationMs,
           usage: e.usage ?? null,
           totals: tokenTotals(e.usage),
@@ -1365,6 +1578,7 @@ export const register: Register = on => {
       }
       // The answer the next prompt is read against, for the classifier.
       await update($, session, p => ({ ...normalize(p), lastAnswer: String(e.answer ?? '').slice(0, 600) }))
+      await keepMemory($)
       // A stopped turn leaves its task unfinished: the next short message continues it.
       lastTurnStopped = e.reason === 'aborted'
       if (failure) await noteFailure($, failure)
@@ -1858,7 +2072,7 @@ export const register: Register = on => {
     }
     const color = left < 60_000 ? 'warning' : 'success'
     // Before any thinking: a ping re-reads the cached chat; going cold writes it all again.
-    const costs = keepWarmCosts(st.tokens, lastAnswerModel || baseModel, cfg.savings.prices)
+    const costs = keepWarmCosts(st.tokens, lastAnswerModel || baseModel, cfg.savings.prices, st.ttlMs >= 3_600_000)
     return (
       <Box flexDirection="row" gap={1}>
         <Text>

@@ -32,7 +32,15 @@ export type Tokens = {
   output_tokens?: number | null
   cache_read_input_tokens?: number | null
   cache_creation_input_tokens?: number | null
+  /** The part of the cache writes made for one hour, when the engine reports it. */
+  ephemeral_1h_input_tokens?: number | null
 }
+
+/** A one-hour cache write costs 2x input; the table's five-minute write is 1.25x. */
+const ONE_HOUR_WRITE = 2 / 1.25
+/** Haiku's list prices are five times higher for a request whose prompt is over this many tokens. */
+const HAIKU_LONG_PROMPT = 100_000
+const HAIKU_LONG_FACTOR = 5
 
 /** The four token counts of one turn, and their total (what the session percentage is built from, before weighting). */
 export function tokenTotals(t: Tokens | null | undefined) {
@@ -44,17 +52,23 @@ export function tokenTotals(t: Tokens | null | undefined) {
   return { input, output, cacheRead, cacheWrite, total: input + output + cacheRead + cacheWrite }
 }
 
-/** What these tokens cost on this model, in dollars; null when the model has no price. */
-export function priceOf(t: Tokens | null | undefined, model: string | undefined, prices: Record<Family, Price>): number | null {
+/**
+ * What these tokens cost on this model, in dollars; null when the model has no price.
+ * `promptTokens` is the size of the chat, for Haiku's higher rate on long prompts.
+ */
+export function priceOf(t: Tokens | null | undefined, model: string | undefined, prices: Record<Family, Price>, promptTokens = 0): number | null {
   const f = familyOf(model)
   if (!t || !f) return null
   const p = prices[f]
+  const writes = t.cache_creation_input_tokens ?? 0
+  const hourWrites = Math.min(writes, t.ephemeral_1h_input_tokens ?? 0)
   const usd =
     (t.input_tokens ?? 0) * p.input +
     (t.output_tokens ?? 0) * p.output +
-    (t.cache_creation_input_tokens ?? 0) * p.cacheWrite +
+    (writes - hourWrites + hourWrites * ONE_HOUR_WRITE) * p.cacheWrite +
     (t.cache_read_input_tokens ?? 0) * p.cacheRead
-  return usd / 1_000_000
+  const long = f === 'haiku' && promptTokens > HAIKU_LONG_PROMPT ? HAIKU_LONG_FACTOR : 1
+  return (usd * long) / 1_000_000
 }
 
 /**
@@ -163,11 +177,11 @@ export function usd(n: number): string {
  * any thinking), and what letting it go cold costs (writing the whole chat to the cache again).
  * Null where the model or the size is unknown.
  */
-export function keepWarmCosts(tokens: number | undefined, model: string | undefined, prices: Record<Family, Price>): { ping: number | null; cold: number | null } {
+export function keepWarmCosts(tokens: number | undefined, model: string | undefined, prices: Record<Family, Price>, isOneHour = false): { ping: number | null; cold: number | null } {
   if (tokens === undefined) return { ping: null, cold: null }
   return {
-    ping: priceOf({ cache_read_input_tokens: tokens }, model, prices),
-    cold: priceOf({ cache_creation_input_tokens: tokens }, model, prices),
+    ping: priceOf({ cache_read_input_tokens: tokens }, model, prices, tokens),
+    cold: priceOf({ cache_creation_input_tokens: tokens, ephemeral_1h_input_tokens: isOneHour ? tokens : 0 }, model, prices, tokens),
   }
 }
 

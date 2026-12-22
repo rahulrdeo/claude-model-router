@@ -40,6 +40,10 @@ export const CONFIG_TEMPLATE = `// Model router configuration.
   },
 
   "context": {
+    // In a chat over this many tokens whose cache is still warm, the router does not move to a
+    // smaller model: the switch would rebuild the whole cache, and moving back would again.
+    // It lowers the effort instead. 0 = no such limit.
+    "keepModelAboveTokens": 100000,
     // How many earlier prompts feed the context score.
     "historySize": 5,
     // How much earlier conversation counts for an ordinary prompt (0-1).
@@ -200,7 +204,8 @@ export const CONFIG_TEMPLATE = `// Model router configuration.
   // A small model reads each new message with the last exchange, and judges its complexity,
   // its sentiment and whether it is feedback on the last result. Feedback inherits the task's
   // level; negative feedback raises it. The message and an excerpt of the last answer are sent
-  // to this model. If it fails or times out, the rules decide alone.
+  // to this model. If it fails or times out, the rules decide alone, or the current model is
+  // kept when they find nothing but the length to go on.
   "classifier": {
     "enabled": true,
     "model": "haiku",
@@ -211,13 +216,14 @@ export const CONFIG_TEMPLATE = `// Model router configuration.
     "negativeBump": 10,
     // The score range each complexity maps to for a new task (0-100). The rules' score is held
     // inside it, so the classifier sets the level and the rules place the prompt within it.
-    // On the default ladder: simple = Haiku; moderate = Sonnet; complex = Sonnet high to Opus
-    // medium; architecture = Opus medium. Higher levels come from escalation, /route next or
+    // On the default ladder: simple = Haiku; moderate = Sonnet; complex and
+    // architecture = Opus medium, however short the prompt is. To send complex work to Sonnet
+    // at high effort instead, set its range to 48-64. Higher levels come from escalation, /route next or
     // an effort lock. Raise "max" to let a complexity go higher (75-89 is Opus high, 90+ xhigh).
     "bands": {
       "simple":       { "min": 0,  "max": 29 },
       "moderate":     { "min": 30, "max": 64 },
-      "complex":      { "min": 48, "max": 74 },
+      "complex":      { "min": 65, "max": 74 },
       "architecture": { "min": 65, "max": 74 }
     }
   },

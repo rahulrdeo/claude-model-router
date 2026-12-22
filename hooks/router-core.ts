@@ -51,6 +51,8 @@ export type RouterConfig = {
     minPromptsBetweenSwitches: number
   }
   context: {
+    /** In a chat over this many tokens whose cache is still warm, no move to a smaller model; 0 = no limit. */
+    keepModelAboveTokens: number
     /** How many earlier prompts feed the context score. */
     historySize: number
     /** Weight of earlier conversation for an ordinary prompt (0-1). */
@@ -187,11 +189,11 @@ export const DEFAULT_CONFIG: RouterConfig = {
     effort: 'low',
     timeoutMs: 3000,
     negativeBump: 10,
-    // Architecture: Opus at medium. Higher levels come from escalation, /route next or an effort lock.
+    // Complex and architecture: Opus at medium, however short the prompt is. Higher levels come from escalation, /route next or an effort lock.
     bands: {
       simple: { min: 0, max: 29 },
       moderate: { min: 30, max: 64 },
-      complex: { min: 48, max: 74 },
+      complex: { min: 65, max: 74 },
       architecture: { min: 65, max: 74 },
     },
   },
@@ -214,6 +216,7 @@ export const DEFAULT_CONFIG: RouterConfig = {
   models: { haiku: 'haiku', sonnet: 'sonnet', opus: 'opus' },
   thresholds: { haikuMax: 30, opusMin: 65, switchMargin: 8, minPromptsBetweenSwitches: 2 },
   context: {
+    keepModelAboveTokens: 100000,
     historySize: 5,
     weight: 0.25,
     followUpWeight: 0.6,
@@ -455,6 +458,7 @@ export function mergeConfig(user: unknown): { config: RouterConfig; warnings: st
   }
   if (isObj(user.context)) {
     const c = user.context
+    config.context.keepModelAboveTokens = num(c.keepModelAboveTokens, 'context.keepModelAboveTokens', 0, 10_000_000) ?? config.context.keepModelAboveTokens
     config.context.historySize = num(c.historySize, 'context.historySize', 0, 50) ?? config.context.historySize
     config.context.weight = num(c.weight, 'context.weight', 0, 1) ?? config.context.weight
     config.context.followUpWeight = num(c.followUpWeight, 'context.followUpWeight', 0, 1) ?? config.context.followUpWeight
@@ -660,13 +664,18 @@ export type Analysis = {
 
 const clamp = (n: number, lo = 0, hi = 100) => Math.max(lo, Math.min(hi, n))
 
-/** Whole-word-ish match: keywords match at word starts, so "api" does not match "capital". */
+/**
+ * Whole-word-ish match: keywords match at word starts, so "api" does not match "capital" and
+ * "optimi" matches "optimise". Keywords of up to three letters must be the whole word (or its
+ * plural): otherwise "it" matches "items", "app" matches "approve" and "now" matches "nowhere".
+ */
 function countMatches(text: string, keywords: readonly string[]): number {
   let hits = 0
   for (const k of keywords) {
     if (!k) continue
     const escaped = k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    if (new RegExp(`(^|[^a-z0-9])${escaped}`, 'i').test(text)) hits++
+    const end = /^[a-z0-9]{1,3}$/i.test(k) ? 's?(?![a-z0-9])' : ''
+    if (new RegExp(`(^|[^a-z0-9])${escaped}${end}`, 'i').test(text)) hits++
   }
   return hits
 }
@@ -797,9 +806,13 @@ const tierIndex = (t: Tier) => TIERS.indexOf(t)
  * Applies hysteresis: leave the current tier only when the score clears the
  * boundary by `switchMargin`, and not within `minPromptsBetweenSwitches` of
  * the last switch unless the jump spans two tiers.
+ *
+ * A move up that the classifier asked for is not held: the bands put a moderate task at 30 and
+ * cap build work at 70, both inside the margin, so holding it would strand real work on the
+ * smaller model. Moves down always keep the margin, which is what protects the cache.
  */
 export function decide(
-  analysis: Pick<Analysis, 'score' | 'tier'>,
+  analysis: Pick<Analysis, 'score' | 'tier' | 'classified'>,
   current: Tier,
   promptsSinceSwitch: number,
   cfg: RouterConfig,
@@ -809,6 +822,7 @@ export function decide(
 
   const { haikuMax, opusMin, switchMargin, minPromptsBetweenSwitches } = cfg.thresholds
   const up = tierIndex(recommended) > tierIndex(current)
+  if (up && analysis.classified) return { recommended, target: recommended, isSwitch: true }
   // The boundary crossed when leaving `current` in that direction.
   const boundary = up ? (current === 'haiku' ? haikuMax : opusMin) : current === 'opus' ? opusMin : haikuMax
   const clearance = up ? analysis.score - boundary : boundary - 1 - analysis.score
@@ -961,15 +975,31 @@ export function isNegativeFeedback(prompt: string, cfg: RouterConfig): boolean {
   return wordCount(text) <= cfg.escalation.feedbackMaxWords && countMatches(text, cfg.escalation.feedbackKeywords) > 0
 }
 
+/**
+ * What a request error says: `stopped` (the person interrupted it), `temporary` (a busy or
+ * unreachable API, which says nothing about the model), or `refused` (the model or effort).
+ */
+export function errorKind(text: string): 'stopped' | 'temporary' | 'refused' {
+  if (/abort|interrupt/i.test(text)) return 'stopped'
+  if (/rate.?limit|overload|\b(429|500|502|503|529)\b|time.?out|timed out|network|ECONN|socket|fetch failed/i.test(text)) return 'temporary'
+  return 'refused'
+}
+
 /** True when a Bash run looks like a test or build run. */
 export function isTestCommand(command: string, cfg: RouterConfig): boolean {
   return countMatches(command.toLowerCase(), cfg.escalation.testCommandPatterns) > 0
 }
 
-/** True when a test or build run failed: it errored, or its output reports failures (not "0 failed"). */
+/**
+ * True when a test or build run failed: it errored, or its output reports failures. A runner's
+ * own count decides when there is one ("2 failed", "0 fail"): test names and other output in the
+ * same command often contain words such as "error:" or "failure".
+ */
 export function runFailed(isError: boolean, output: string, cfg: RouterConfig): boolean {
   if (isError) return true
   const text = output.toLowerCase().replace(/\b0 (failed|failing|failures?|errors?)\b/g, '')
+  if (/\b[1-9]\d* (failed|failing|failures?|fail)\b/.test(text)) return true
+  if (/\b0 (failed|failing|failures?|fail)\b/.test(output.toLowerCase())) return false
   return cfg.escalation.failurePatterns.some(p => p !== '' && text.includes(p))
 }
 
@@ -1177,9 +1207,12 @@ export function isContinuation(prompt: string, cfg: RouterConfig): boolean {
  * Applies a verdict to the rules' analysis.
  * - Feedback on the last task: the task's score carries over, and negative feedback
  *   raises it by `classifier.negativeBump`, so repeated complaints keep climbing.
+ * - Feedback that itself asks for harder work (more than 4 words, a higher complexity than the
+ *   task's level) is lifted to that complexity: "now migrate all of it" is not a small edit.
  * - A message that continues the last task (`memory.continues`) keeps its score too.
  * - A new task: the rules' score held inside the band for the classifier's complexity,
- *   still under the task type's ceiling.
+ *   still under the task type's ceiling. A "simple" verdict on a prompt the rules place in the
+ *   Opus range is read as moderate: the two disagree too much to trust the cheapest model.
  */
 export function applyVerdict(a: Analysis, v: Verdict, memory: { taskScore: number | null; continues?: boolean }, cfg: RouterConfig): Analysis {
   const c = cfg.classifier
@@ -1190,19 +1223,24 @@ export function applyVerdict(a: Analysis, v: Verdict, memory: { taskScore: numbe
   if ((v.isFeedback || memory.continues === true) && memory.taskScore !== null) {
     const bump = v.sentiment === 'negative' ? c.negativeBump : 0
     score = Math.round(clamp(memory.taskScore + bump))
-    reason =
-      bump > 0
+    const floor = v.isFeedback && a.words > 4 ? c.bands[v.complexity].min : 0
+    const lifted = floor > score
+    if (lifted) score = floor
+    reason = lifted
+      ? `${v.complexity} follow-up, above the last task (${memory.taskScore})`
+      : bump > 0
         ? `feedback: last result was not right, +${bump} on ${memory.taskScore}`
         : v.isFeedback
           ? `feedback on the last task (${memory.taskScore})`
           : `continues the last task (${memory.taskScore})`
   } else {
-    const band = c.bands[v.complexity]
+    const level = v.complexity === 'simple' && a.ownScore >= cfg.thresholds.opusMin ? 'moderate' : v.complexity
+    const band = c.bands[level]
     score = Math.min(band.max, Math.max(band.min, a.score))
     const ceiling = cfg.scoring.taskCeilings[a.type]
     if (ceiling !== undefined) score = Math.min(score, ceiling)
     score = Math.round(clamp(score))
-    reason = `${v.complexity} task (classifier), ${a.reason}`
+    reason = `${level} task (classifier${level === v.complexity ? '' : ' said simple, the rules disagree'}), ${a.reason}`
   }
   return {
     ...a,
