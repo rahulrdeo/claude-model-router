@@ -72,6 +72,7 @@ import {
   statusLine,
   tierOf,
   TIERS,
+  typedText,
   type Analysis,
   type Combo,
   type Decision,
@@ -614,7 +615,8 @@ async function recallMemory($: EngineInterface): Promise<void> {
     effective: isSameBase && m.effective !== null && (TIERS as readonly string[]).includes(m.effective) ? m.effective : p.effective,
     effort: isSameBase && isEffort(m.effort) ? m.effort : (p.effort ?? null),
     taskScore: typeof m.taskScore === 'number' ? Math.max(0, Math.min(100, m.taskScore)) : null,
-    lastTask: String(m.lastTask ?? '').slice(0, 400),
+    // Kept by a version before 1.4.2, it can be the app's note instead of the task.
+    lastTask: String(m.lastTask ?? '').startsWith('<system-reminder>') ? '' : String(m.lastTask ?? '').slice(0, 400),
     lastAnswer: String(m.lastAnswer ?? '').slice(0, 600),
     history: m.history.filter(h => typeof h?.score === 'number' && typeof h?.type === 'string').slice(-Math.max(1, cfg.context.historySize)),
   }))
@@ -661,7 +663,7 @@ async function followSession($: EngineInterface): Promise<void> {
 async function withTranscript($: EngineInterface, s: Required<RouterSession>): Promise<Required<RouterSession>> {
   if (s.lastTask) return s
   try {
-    const messages = await $.session.messages()
+    const messages = (await $.session.messages()).map(m => ({ role: m.role, text: m.role === 'user' ? typedText(m.text) : m.text }))
     const words = (t: string) => t.trim().split(/\s+/).length
     const task = messages.findLast(m => m.role === 'user' && words(m.text) > 4)
     const answer = messages.findLast(m => m.role === 'assistant' && m.text.trim() !== '')
@@ -1320,6 +1322,8 @@ export const register: Register = on => {
     if (e.command || e.isMeta || !PERSON_ORIGINS.has(e.origin.kind)) {
       return next(e)
     }
+    // The app's own notes around the message are not the person's words.
+    const text = typedText(e.text)
     try {
       await loadConfig($)
       await followSession($)
@@ -1338,13 +1342,13 @@ export const register: Register = on => {
         await writeLog($, { event: 'next', tier: pending.tier, effort: pending.effort })
       }
       // "That didn't work": escalate from what ran last.
-      if (mode !== 'off' && !pending && !s.escalation && s.last && isNegativeFeedback(e.text, cfg)) {
+      if (mode !== 'off' && !pending && !s.escalation && s.last && isNegativeFeedback(text, cfg)) {
         // Recommend mode shows it in the dialog that follows; manual mode gets a toast.
         await noteFailure($, 'you said the last result was poor', mode === 'manual')
       }
       if (mode === 'auto' || mode === 'recommend' || mode === 'lock') {
-        const classified = await classifyPrompt($, e.text, mode === 'lock' ? s : await withTranscript($, s), pending !== null)
-        await route($, e.text, pending !== null, classified)
+        const classified = await classifyPrompt($, text, mode === 'lock' ? s : await withTranscript($, s), pending !== null)
+        await route($, text, pending !== null, classified)
       } else if (mode === 'manual') {
         // No analysis. A pending escalation was already suggested; it is not applied.
         await update($, session, p => ({ ...normalize(p), escalation: null }))

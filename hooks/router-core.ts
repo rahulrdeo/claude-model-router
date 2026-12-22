@@ -680,6 +680,29 @@ function countMatches(text: string, keywords: readonly string[]): number {
   return hits
 }
 
+/**
+ * What the person typed, without the notes the app puts around it. The desktop app starts the
+ * first message of a chat with a hidden `<system-reminder>` of several hundred words, which would
+ * otherwise be scored as the prompt. Only whole blocks at the start and the end are taken off:
+ * the same tag inside a message is the person's own text.
+ */
+export function typedText(prompt: string): string {
+  const open = '<system-reminder>'
+  const close = '</system-reminder>'
+  let text = prompt.trim()
+  while (text.startsWith(open)) {
+    const end = text.indexOf(close)
+    if (end < 0) break
+    text = text.slice(end + close.length).trim()
+  }
+  while (text.endsWith(close)) {
+    const start = text.lastIndexOf(open)
+    if (start < 0) break
+    text = text.slice(0, start).trim()
+  }
+  return text
+}
+
 const wordCount = (text: string) => (text.trim() === '' ? 0 : text.trim().split(/\s+/).length)
 
 export function tierForScore(score: number, cfg: RouterConfig): Tier {
@@ -1211,8 +1234,7 @@ export function isContinuation(prompt: string, cfg: RouterConfig): boolean {
  *   task's level) is lifted to that complexity: "now migrate all of it" is not a small edit.
  * - A message that continues the last task (`memory.continues`) keeps its score too.
  * - A new task: the rules' score held inside the band for the classifier's complexity,
- *   still under the task type's ceiling. A "simple" verdict on a prompt the rules place in the
- *   Opus range is read as moderate: the two disagree too much to trust the cheapest model.
+ *   still under the task type's ceiling.
  */
 export function applyVerdict(a: Analysis, v: Verdict, memory: { taskScore: number | null; continues?: boolean }, cfg: RouterConfig): Analysis {
   const c = cfg.classifier
@@ -1234,13 +1256,12 @@ export function applyVerdict(a: Analysis, v: Verdict, memory: { taskScore: numbe
           ? `feedback on the last task (${memory.taskScore})`
           : `continues the last task (${memory.taskScore})`
   } else {
-    const level = v.complexity === 'simple' && a.ownScore >= cfg.thresholds.opusMin ? 'moderate' : v.complexity
-    const band = c.bands[level]
+    const band = c.bands[v.complexity]
     score = Math.min(band.max, Math.max(band.min, a.score))
     const ceiling = cfg.scoring.taskCeilings[a.type]
     if (ceiling !== undefined) score = Math.min(score, ceiling)
     score = Math.round(clamp(score))
-    reason = `${level} task (classifier${level === v.complexity ? '' : ' said simple, the rules disagree'}), ${a.reason}`
+    reason = `${v.complexity} task (classifier), ${a.reason}`
   }
   return {
     ...a,
