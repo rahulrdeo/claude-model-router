@@ -953,3 +953,26 @@ test('a one-line question rated moderate runs on Sonnet, not Opus', async ($, on
   await turn($, 'Should I prepay my loan or invest?')
   expect(w.models.at(-1)).toBe('sonnet')
 })
+
+// ---------------------------------------------------------------------------
+// The desktop app's hidden note in front of the first message
+
+const APP_NOTE = `<system-reminder>\n${'Before your first file edit, build the project structure, create src/app.ts and review the architecture. '.repeat(45)}\n</system-reminder>\n\n`
+
+for (const [label, verdict] of [['rated simple', NEW_SIMPLE], ['with no answer from the classifier', undefined]] as const) {
+  test(`"What is 2+2?" as the first message of a desktop chat runs on Haiku, ${label}`, async ($, on) => {
+    const w = world(on, { store: { ...AUTO, logging: true }, fresh: true })
+    await start($)
+    w.verdict = verdict
+    await turn($, `${APP_NOTE}What is 2+2?`)
+    expect(w.models.at(-1)).toBe('haiku')
+    expect(w.efforts.at(-1)).toBe('low')
+    const line = (w.files.get(`${DIR}/routing.log`) ?? '').trim().split('\n').map(l => JSON.parse(l)).find(l => l.event === 'route')
+    expect(line.words).toBe(3)
+    const prompts = (w as unknown as { classifierPrompts: string[] }).classifierPrompts
+    expect(prompts.at(-1)).not.toContain('system-reminder')
+    // The next message sees the question as the previous task, not the note.
+    await turn($, 'and 3+3?')
+    expect(prompts.at(-1)).toContain('Previous task: What is 2+2?')
+  })
+}

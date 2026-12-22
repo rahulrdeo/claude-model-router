@@ -24,7 +24,7 @@ import {
   tierForScore,
   tierOf,
 } from '../hooks/router-core'
-import { errorKind, isContinuation } from '../hooks/router-core'
+import { errorKind, isContinuation, typedText } from '../hooks/router-core'
 
 const cfg = DEFAULT_CONFIG
 
@@ -618,10 +618,17 @@ describe('logic repairs', () => {
     expect(decide({ score: 32, tier: 'sonnet' }, 'haiku', 5, cfg).target).toBe('haiku')
   })
 
-  test('"simple" on a prompt the rules rate Opus work is read as moderate', () => {
+  test('the classifier decides "simple", whatever the rules say about length', () => {
     const v = { complexity: 'simple', sentiment: 'neutral', isFeedback: false } as never
-    expect(applyVerdict({ ...(base as object), ownScore: 100, score: 100, tier: 'opus' } as never, v, { taskScore: null, continues: false }, cfg).tier).not.toBe('haiku')
-    expect(applyVerdict({ ...(base as object), ownScore: 40 } as never, v, { taskScore: null, continues: false }, cfg).tier).toBe('haiku')
+    expect(applyVerdict({ ...(base as object), ownScore: 100, score: 100, tier: 'opus' } as never, v, { taskScore: null, continues: false }, cfg).tier).toBe('haiku')
+  })
+
+  test("the app's notes around a message are not the person's words", () => {
+    const note = '<system-reminder>\nCreate files, build, design the architecture.\n</system-reminder>'
+    expect(typedText(`${note}\n\nWhat is 2+2?`)).toBe('What is 2+2?')
+    expect(typedText(`${note}\n${note}\nWhat is 2+2?\n${note}`)).toBe('What is 2+2?')
+    expect(typedText('Why does <system-reminder>x</system-reminder> show up here?')).toBe('Why does <system-reminder>x</system-reminder> show up here?')
+    expect(typedText('<system-reminder> never closed')).toBe('<system-reminder> never closed')
   })
 
   test('a busy API is told apart from a refused model', () => {
